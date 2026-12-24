@@ -514,14 +514,69 @@
 
   // ---------- templates ----------
   async function viewTemplates(main) {
-    const { data } = await sb.from("templates").select("*").eq("workspace_id", S.ws.id).order("name");
+    const { data: accounts } = await sb.from("wa_accounts").select("*").eq("workspace_id", S.ws.id).order("created_at");
+    const body = h("tbody", {}); const formHost = h("div", {});
     const pill = (s) => h("span", { class: "pill " + (s === "APPROVED" ? "ok" : s === "REJECTED" ? "bad" : "warn") }, s || "—");
-    main.append(h("div", { class: "page" },
-      h("header", {}, h("h1", { class: "grow" }, "Templates"), h("span", { class: "muted small" }, "Created and approved in Meta's WhatsApp Manager; synced from Connection")),
-      h("div", { class: "card tablewrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Language"), h("th", {}, "Category"), h("th", {}, "Status"), h("th", {}, "Text"))),
-        h("tbody", {}, (data || []).length ? data.map((t) => h("tr", {}, h("td", {}, t.name), h("td", {}, t.language), h("td", {}, t.category || "—"), h("td", {}, pill(t.status)),
-          h("td", { class: "small muted" }, ((t.components || []).find((c) => c.type === "BODY")?.text || "").slice(0, 140))))
-          : h("tr", {}, h("td", { colspan: 5, class: "empty" }, "No templates synced yet.")))))));
+    async function load() {
+      const { data } = await sb.from("templates").select("*").eq("workspace_id", S.ws.id).order("name");
+      body.replaceChildren(...((data || []).length ? data.map((t) => h("tr", {}, h("td", {}, t.name), h("td", {}, t.language), h("td", {}, (t.category || "—").toLowerCase()), h("td", {}, pill(t.status)),
+        h("td", { class: "small muted" }, ((t.components || []).find((c) => c.type === "BODY")?.text || "").slice(0, 140))))
+        : [h("tr", {}, h("td", { colspan: 5, class: "empty" }, (accounts || []).length ? "No templates yet. Create one, or refresh to pull existing ones from Meta." : "Connect a WhatsApp account first, then templates appear here."))]));
+    }
+    const refreshBtn = h("button", { class: "btn", onclick: async () => {
+      refreshBtn.disabled = true;
+      try { let n = 0; for (const a of accounts || []) n += (await callFn("wa-connect", { action: "sync", account_id: a.id })).templates; toast(`Refreshed ${n} templates from Meta.`); await load(); }
+      catch (e) { fail(e); } finally { refreshBtn.disabled = false; }
+    } }, "Refresh from Meta");
+
+    function showForm() {
+      const acc = h("select", { class: "input" }, accounts.map((a) => h("option", { value: a.id }, a.label || "Account " + a.waba_id)));
+      const name = h("input", { class: "input", required: true, placeholder: "e.g. new_collection_launch", oninput: (e) => { e.target.value = e.target.value.toLowerCase().replace(/[^a-z0-9_]+/g, "_"); } });
+      const cat = h("select", { class: "input" }, h("option", { value: "MARKETING" }, "Marketing: offers, launches, promotions"), h("option", { value: "UTILITY" }, "Utility: order and account updates"));
+      const lang = h("select", { class: "input" }, [["en", "English"], ["en_US", "English (US)"], ["hi", "Hindi"], ["mr", "Marathi"], ["gu", "Gujarati"], ["ta", "Tamil"], ["te", "Telugu"], ["bn", "Bengali"], ["ar", "Arabic"]].map(([v, l]) => h("option", { value: v }, l)));
+      const header = h("input", { class: "input", maxlength: 60, placeholder: "Optional short title" });
+      const text = h("textarea", { class: "input", rows: 5, required: true, maxlength: 1024, placeholder: "Hi {{1}}, our new collection is live…" });
+      const footer = h("input", { class: "input", maxlength: 60, placeholder: "Optional, e.g. Reply STOP to unsubscribe" });
+      const exHost = h("div", {}); let exInputs = [];
+      function paintExamples() {
+        const n = new Set((text.value.match(/\{\{\s*\d+\s*\}\}/g) || []).map((m) => m.replace(/\D/g, ""))).size;
+        const old = exInputs.map((i) => i.value);
+        exInputs = Array.from({ length: n }, (_, i) => h("input", { class: "input", required: true, value: old[i] || "", placeholder: i === 0 ? "e.g. Priya" : "Sample value" }));
+        exHost.replaceChildren(...exInputs.map((inp, i) => h("label", { class: "field" }, h("span", {}, `Sample for {{${i + 1}}}`), inp)), n ? h("div", { class: "small muted", style: "margin:-.4rem 0 .8rem" }, "Meta's reviewers see these samples; customers never do.") : "");
+      }
+      text.addEventListener("input", paintExamples);
+      const btnRows = [0, 1].map(() => ({ type: h("select", { class: "input", style: "max-width:150px" }, h("option", { value: "" }, "No button"), h("option", { value: "URL" }, "Link"), h("option", { value: "QUICK_REPLY" }, "Quick reply")),
+        text: h("input", { class: "input", maxlength: 25, placeholder: "Button text" }), url: h("input", { class: "input", type: "url", placeholder: "https://… (links only)" }) }));
+      const go = h("button", { class: "btn primary" }, "Submit to Meta for review");
+      formHost.replaceChildren(h("div", { class: "card" }, h("h2", { style: "margin-bottom:.8rem" }, "New template"),
+        h("form", { onsubmit: async (e) => {
+          e.preventDefault(); go.disabled = true;
+          try {
+            const r = await callFn("wa-template", { account_id: acc.value, name: name.value.trim(), category: cat.value, language: lang.value, header_text: header.value, body: text.value, footer: footer.value,
+              examples: exInputs.map((i) => i.value), buttons: btnRows.filter((b) => b.type.value && b.text.value.trim()).map((b) => ({ type: b.type.value, text: b.text.value, url: b.url.value })) });
+            toast(r.status === "APPROVED" ? "Approved by Meta. Ready to use." : `Submitted. Meta's status: ${r.status}.` + (r.category !== cat.value ? ` Meta filed it as ${String(r.category).toLowerCase()}.` : ""));
+            formHost.replaceChildren(); load();
+          } catch (err) { fail(err); go.disabled = false; }
+        } },
+          accounts.length > 1 ? h("label", { class: "field" }, h("span", {}, "WhatsApp account"), acc) : null,
+          h("label", { class: "field" }, h("span", {}, "Template name"), name, h("em", {}, "Lowercase letters, numbers and underscores. Customers never see it.")),
+          h("div", { class: "row wrap" }, h("label", { class: "field grow" }, h("span", {}, "Category"), cat), h("label", { class: "field grow" }, h("span", {}, "Language"), lang)),
+          h("label", { class: "field" }, h("span", {}, "Header"), header),
+          h("label", { class: "field" }, h("span", {}, "Message"), text, h("em", {}, "Use {{1}}, {{2}} for parts that change per customer. Don't start or end the message with one.")),
+          exHost,
+          h("label", { class: "field" }, h("span", {}, "Footer"), footer),
+          h("div", { class: "field" }, h("span", { style: "display:block;font-size:.85rem;font-weight:500;margin-bottom:.3rem" }, "Buttons"), btnRows.map((b) => h("div", { class: "row wrap", style: "margin-bottom:.4rem" }, b.type, h("div", { class: "grow", style: "min-width:140px" }, b.text), h("div", { class: "grow", style: "min-width:180px" }, b.url)))),
+          h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => formHost.replaceChildren() }, "Cancel")))));
+      paintExamples();
+    }
+
+    const canAdd = isAdmin() && (accounts || []).length;
+    main.append(h("div", { class: "page stack" },
+      h("header", {}, h("h1", { class: "grow" }, "Templates"), canAdd ? refreshBtn : null, canAdd ? h("button", { class: "btn primary", onclick: showForm }, "New template") : null),
+      formHost,
+      h("div", { class: "card tablewrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Language"), h("th", {}, "Category"), h("th", {}, "Status"), h("th", {}, "Text"))), body)),
+      h("p", { class: "muted small" }, "Meta reviews every template before it can be sent. Templates with an image, video or document header are created in Meta's WhatsApp Manager for now; refresh to bring them in.")));
+    load();
   }
 
   // ---------- connection ----------
