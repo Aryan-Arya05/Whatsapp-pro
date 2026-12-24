@@ -148,11 +148,12 @@
         if (i >= 0) S.msgs[i] = row; else S.msgs.push(row);
         if (S.view === "inbox") paintMsgs(true);
       })
+      .on("postgres_changes", { event: "*", schema: "public", table: "broadcasts", filter: `workspace_id=eq.${S.ws.id}` }, () => { if (S.view === "broadcasts" && paintBroadcasts) paintBroadcasts(); })
       .subscribe();
   }
 
   // ---------- shell ----------
-  const NAV = [["inbox", "Inbox", "💬"], ["contacts", "Contacts", "👥"], ["templates", "Templates", "🧩"], ["connection", "Connection", "🔌"], ["team", "Team", "⚙️"]];
+  const NAV = [["inbox", "Inbox", "💬"], ["contacts", "Contacts", "👥"], ["broadcasts", "Broadcasts", "📣"], ["templates", "Templates", "🧩"], ["connection", "Connection", "🔌"], ["team", "Team", "⚙️"]];
   let navCountEl;
   function paintNavCount() {
     if (!navCountEl) return;
@@ -172,7 +173,7 @@
     const main = h("main", { class: "main" });
     mount(h("div", { class: "shell" }, side, main));
     paintNavCount();
-    ({ inbox: viewInbox, contacts: viewContacts, templates: viewTemplates, connection: viewConnection, team: viewTeam })[S.view](main);
+    ({ inbox: viewInbox, contacts: viewContacts, broadcasts: viewBroadcasts, templates: viewTemplates, connection: viewConnection, team: viewTeam })[S.view](main);
   }
 
   // ---------- inbox ----------
@@ -366,6 +367,148 @@
       h("header", {}, h("h1", { class: "grow" }, "Contacts"), count, search, file, h("button", { class: "btn primary", onclick: () => file.click() }, "Import CSV")),
       h("p", { class: "muted small" }, "CSV columns: phone, name, tags (tags separated by ;). Ten-digit numbers are treated as Indian (+91). Customers who reply STOP are opted out automatically."),
       h("div", { class: "card tablewrap" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Number"), h("th", {}, "Broadcast consent"), h("th", {}, "Tags"))), body))));
+    load();
+  }
+
+  // ---------- broadcasts ----------
+  const META_IN_MARKETING_RATE = 0.8631; // Meta's India list rate per delivered marketing message, before GST
+  let paintBroadcasts = null;
+
+  async function viewBroadcasts(main) {
+    const listEl = h("div", { class: "stack" });
+    const page = h("div", { class: "page stack" });
+    const newBtn = isAdmin() ? h("button", { class: "btn primary", onclick: () => showForm() }, "New broadcast") : null;
+    const formHost = h("div", {});
+    page.append(h("header", {}, h("h1", { class: "grow" }, "Broadcasts"), newBtn), formHost, listEl);
+    main.append(page);
+
+    const pillFor = (s) => ({ sending: "ok", done: "ok", paused: "warn", stopped: "bad", scheduled: "", draft: "" })[s] || "";
+    async function setStatus(b, status) {
+      const patch = { status }; if (status === "sending") patch.stop_reason = null; if (status === "stopped") patch.finished_at = new Date().toISOString();
+      const { error } = await sb.from("broadcasts").update(patch).eq("id", b.id); if (error) return fail(error); load();
+    }
+    async function load() {
+      const { data, error } = await sb.from("broadcasts").select("*").eq("workspace_id", S.ws.id).order("created_at", { ascending: false }).limit(50);
+      if (error) return fail(error);
+      if (!data.length) { listEl.replaceChildren(h("div", { class: "card empty" }, "No broadcasts yet.")); return; }
+      listEl.replaceChildren(...data.map((b) => {
+        const num = S.numbers.find((n) => n.id === b.number_id);
+        const done = b.sent + b.failed + b.skipped, pct = b.total ? Math.round((done / b.total) * 100) : 0;
+        const stat = (label, v) => h("div", {}, h("div", { style: "font-weight:600;font-size:1.1rem" }, v.toLocaleString("en-IN")), h("div", { class: "small muted" }, label));
+        return h("div", { class: "card" },
+          h("div", { class: "row wrap" }, h("h2", { class: "grow" }, b.name), h("span", { class: "pill " + pillFor(b.status) }, b.status),
+            isAdmin() && b.status === "sending" ? h("button", { class: "btn sm", onclick: () => setStatus(b, "paused") }, "Pause") : null,
+            isAdmin() && b.status === "paused" ? h("button", { class: "btn sm", onclick: () => confirm("Resume sending? Check the pause reason first.") && setStatus(b, "sending") }, "Resume") : null,
+            isAdmin() && ["sending", "paused", "scheduled"].includes(b.status) ? h("button", { class: "btn sm", onclick: () => confirm("Stop this broadcast for good? Unsent customers will not receive it.") && setStatus(b, "stopped") }, "Stop") : null),
+          h("div", { class: "small muted" }, `Template ${b.template_name} · ${num ? (num.label || num.display_number) : "number"}`, b.audience_tag ? ` · tag “${b.audience_tag}”` : " · all opted-in contacts",
+            b.status === "scheduled" ? ` · scheduled for ${new Date(b.scheduled_at).toLocaleString()}` : ""),
+          b.stop_reason ? h("div", { class: "note", style: "margin-top:.6rem" }, b.stop_reason) : null,
+          h("div", { style: "height:6px;background:#e7ece9;border-radius:99px;margin:.8rem 0;overflow:hidden" }, h("div", { style: `height:100%;width:${pct}%;background:var(--brand)` })),
+          h("div", { class: "row wrap", style: "gap:1.6rem" }, stat("Audience", b.total), stat("Sent", b.sent), stat("Delivered", b.delivered), stat("Read", b.read), stat("Failed", b.failed), stat("Skipped", b.skipped)));
+      }));
+    }
+    paintBroadcasts = load;
+
+    async function showForm() {
+      if (!S.numbers.length) return toast("Connect a WhatsApp number first.", true);
+      const { data: tpls } = await sb.from("templates").select("*").eq("workspace_id", S.ws.id).eq("status", "APPROVED").order("name");
+      if (!tpls?.length) return toast("No approved templates. Create one in Meta's WhatsApp Manager, then sync from Connection.", true);
+
+      const name = h("input", { class: "input", required: true, placeholder: "e.g. New collection launch" });
+      const number = h("select", { class: "input" }, S.numbers.map((n) => h("option", { value: n.id }, `${n.label || "Number"} · ${n.display_number || ""}`)));
+      const tplSel = h("select", { class: "input" });
+      const tag = h("input", { class: "input", placeholder: "Leave empty for all opted-in contacts" });
+      const when = h("input", { class: "input", type: "datetime-local" });
+      const rate = h("select", { class: "input" }, [[300, "Gentle: up to 300 a minute"], [600, "Standard: up to 600 a minute"], [1200, "Fast: up to 1,200 a minute"], [2400, "Very fast: up to 2,400 a minute"]].map(([v, l]) => h("option", { value: v, selected: v === 600 }, l)));
+      const varsHost = h("div", {}); const preview = h("div", { class: "note", style: "background:#f0f3f1;color:var(--ink);white-space:pre-wrap" });
+      const audience = h("div", { class: "small", style: "margin:-.4rem 0 .8rem" });
+      let count = 0, collect = () => ({}), blocked = "";
+
+      function fillTemplates() {
+        const acc = S.numbers.find((n) => n.id === number.value)?.wa_account_id;
+        const list = tpls.filter((t) => t.wa_account_id === acc);
+        tplSel.replaceChildren(...list.map((t) => h("option", { value: t.id }, `${t.name} (${t.language}) · ${(t.category || "").toLowerCase()}`)));
+        paintVars();
+      }
+      function paintVars() {
+        const t = tpls.find((x) => x.id === tplSel.value); varsHost.replaceChildren(); blocked = "";
+        if (!t) { preview.textContent = "No approved template on this number's account."; collect = () => null; return; }
+        const comps = t.components || [], body = comps.find((c) => c.type === "BODY"), head = comps.find((c) => c.type === "HEADER");
+        const urlBtn = (comps.find((c) => c.type === "BUTTONS")?.buttons || []).find((x) => x.type === "URL" && /\{\{/.test(x.url || ""));
+        preview.textContent = body?.text || "";
+        const all = (body?.text || "").match(/\{\{\s*[^}]+\s*\}\}/g) || [];
+        if (all.some((m) => !/^\{\{\s*\d+\s*\}\}$/.test(m))) blocked = "This template uses named variables, which are not supported yet. Use a template with numbered variables like {{1}}.";
+        const n = new Set(all.map((m) => m.replace(/\D/g, ""))).size;
+        const rows = [];
+        for (let i = 1; i <= n; i++) {
+          const kind = h("select", { class: "input", style: "max-width:170px" }, h("option", { value: "name" }, "Customer's name"), h("option", { value: "text" }, "Same text for all"));
+          const val = h("input", { class: "input", placeholder: "Fallback if the name is missing, e.g. there" });
+          kind.addEventListener("change", () => (val.placeholder = kind.value === "name" ? "Fallback if the name is missing, e.g. there" : "Text"));
+          if (i > 1) { kind.value = "text"; val.placeholder = "Text"; }
+          rows.push({ kind, val });
+          varsHost.append(h("label", { class: "field" }, h("span", {}, `Variable {{${i}}}`), h("div", { class: "row" }, kind, val)));
+        }
+        let headIn = null, headType = null, btnIn = null;
+        if (head && ["IMAGE", "VIDEO", "DOCUMENT"].includes(head.format)) {
+          headType = head.format.toLowerCase(); headIn = h("input", { class: "input", type: "url", required: true, placeholder: "https://…" });
+          varsHost.append(h("label", { class: "field" }, h("span", {}, `Header ${headType} link`), headIn, h("em", {}, "A public https link to the file Meta should attach.")));
+        } else if (head?.format === "TEXT" && /\{\{/.test(head.text || "")) {
+          headType = "text"; headIn = h("input", { class: "input", required: true });
+          varsHost.append(h("label", { class: "field" }, h("span", {}, "Header variable"), headIn));
+        }
+        if (urlBtn) { btnIn = h("input", { class: "input", required: true, placeholder: "The part that replaces {{1}} in the button link" }); varsHost.append(h("label", { class: "field" }, h("span", {}, "Button link ending"), btnIn)); }
+        if (blocked) varsHost.append(h("div", { class: "note" }, blocked));
+        collect = () => {
+          const p = { body: rows.map((r) => r.kind.value === "name" ? { type: "field", value: "name", fallback: r.val.value.trim() || "there" } : { type: "text", value: r.val.value.trim() }) };
+          if (rows.some((r) => r.kind.value === "text" && !r.val.value.trim())) return null;
+          if (headIn) p.header = headType === "text" ? { type: "text", value: headIn.value.trim() } : { type: headType, link: headIn.value.trim() };
+          if (btnIn) p.button_url = btnIn.value.trim();
+          return { params: p, template: t };
+        };
+        paintAudience();
+      }
+      async function paintAudience() {
+        const { data } = await sb.rpc("audience_count", { ws: S.ws.id, tag: tag.value.trim() || null });
+        count = data || 0;
+        const t = tpls.find((x) => x.id === tplSel.value);
+        const cost = t?.category === "MARKETING" ? ` Meta's charge at its India marketing rate would be about ₹${Math.round(count * META_IN_MARKETING_RATE).toLocaleString("en-IN")} before GST if every message is delivered.` : "";
+        audience.textContent = `${count.toLocaleString("en-IN")} opted-in contacts will receive this.` + cost;
+      }
+      number.addEventListener("change", fillTemplates); tplSel.addEventListener("change", paintVars);
+      let tt; tag.addEventListener("input", () => { clearTimeout(tt); tt = setTimeout(paintAudience, 300); });
+
+      const go = h("button", { class: "btn primary" }, "Review and send");
+      formHost.replaceChildren(h("div", { class: "card" }, h("h2", { style: "margin-bottom:.8rem" }, "New broadcast"),
+        h("form", { onsubmit: async (e) => {
+          e.preventDefault();
+          if (blocked) return toast(blocked, true);
+          const c = collect(); if (!c) return toast("Fill in every template variable.", true);
+          if (!count) return toast("No opted-in contacts match this audience.", true);
+          const at = when.value ? new Date(when.value) : null;
+          if (at && at < new Date()) return toast("The scheduled time is in the past.", true);
+          const num = S.numbers.find((n) => n.id === number.value);
+          if (!confirm(`Send “${c.template.name}” to ${count.toLocaleString("en-IN")} customers from ${num.display_number || num.label}${at ? " at " + at.toLocaleString() : " now"}?\n\nMeta bills each delivered message. This cannot be unsent.`)) return;
+          go.disabled = true;
+          const { data: b, error } = await sb.from("broadcasts").insert({
+            workspace_id: S.ws.id, number_id: number.value, name: name.value.trim(), template_name: c.template.name, template_language: c.template.language,
+            template_category: c.template.category, template_params: c.params, audience_tag: tag.value.trim() || null,
+            scheduled_at: at ? at.toISOString() : null, rate_per_minute: Number(rate.value), created_by: S.user.id,
+          }).select().single();
+          if (error) { go.disabled = false; return fail(error); }
+          const { data: n, error: qErr } = await sb.rpc("queue_broadcast", { p_broadcast: b.id });
+          if (qErr) { await sb.from("broadcasts").update({ status: "stopped", stop_reason: qErr.message }).eq("id", b.id); go.disabled = false; return fail(qErr); }
+          toast(`Queued for ${n.toLocaleString("en-IN")} customers. Sending starts within a minute.`);
+          formHost.replaceChildren(); load();
+        } },
+          h("label", { class: "field" }, h("span", {}, "Broadcast name"), name),
+          h("label", { class: "field" }, h("span", {}, "Send from"), number),
+          h("label", { class: "field" }, h("span", {}, "Template"), tplSel), preview, h("div", { style: "height:.8rem" }), varsHost,
+          h("label", { class: "field" }, h("span", {}, "Audience tag"), tag), audience,
+          h("label", { class: "field" }, h("span", {}, "Send at"), when, h("em", {}, "Leave empty to start now.")),
+          h("label", { class: "field" }, h("span", {}, "Speed"), rate, h("em", {}, "Slower is safer for a new number or a new template.")),
+          h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => formHost.replaceChildren() }, "Cancel")))));
+      fillTemplates();
+    }
     load();
   }
 
