@@ -600,12 +600,13 @@
           : h("tr", {}, h("td", { class: "muted" }, "No numbers found on this account."))))));
     }
 
-    const f = { label: h("input", { class: "input", placeholder: "e.g. Main brand account" }), waba: h("input", { class: "input", inputmode: "numeric", required: true }),
-      token: h("input", { class: "input", type: "password", autocomplete: "off", required: true }), secret: h("input", { class: "input", type: "password", autocomplete: "off" }) };
+    const f = { label: h("input", { class: "input", placeholder: "e.g. Main brand account" }), waba: h("input", { class: "input", name: "wa-account-id", inputmode: "numeric", pattern: "[0-9]{6,20}", title: "Digits only", autocomplete: "off", placeholder: "Digits only, e.g. 102290129340398", required: true }),
+      token: h("input", { class: "input", name: "wa-api-token", type: "text", autocomplete: "off", spellcheck: "false", "data-lpignore": "true", "data-1p-ignore": "true", style: "-webkit-text-security:disc", placeholder: "Starts with EAA…", required: true }),
+      secret: h("input", { class: "input", name: "wa-app-secret", type: "text", autocomplete: "off", spellcheck: "false", "data-lpignore": "true", "data-1p-ignore": "true", style: "-webkit-text-security:disc", placeholder: "32 characters" }) };
     const btn = h("button", { class: "btn primary" }, "Connect account");
     page.append(h("div", { class: "card" }, h("h2", {}, (accounts || []).length ? "Connect another account" : "Connect a WhatsApp account"),
       h("p", { class: "muted small" }, "Uses Meta's official Cloud API. The token is checked against Meta, then stored where only the server can read it."),
-      h("form", { onsubmit: async (e) => {
+      h("form", { autocomplete: "off", onsubmit: async (e) => {
         e.preventDefault(); btn.disabled = true;
         try {
           const r = await callFn("wa-connect", { workspace_id: S.ws.id, label: f.label.value.trim(), waba_id: f.waba.value.trim(), access_token: f.token.value.trim(), app_secret: f.secret.value.trim() });
